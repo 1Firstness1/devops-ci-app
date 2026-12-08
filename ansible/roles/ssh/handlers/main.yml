@@ -1,0 +1,11 @@
+---
+- name: Validate effective SSH configuration
+  ansible.builtin.command: /usr/sbin/sshd -t
+  changed_when: false
+  listen: Apply SSH configuration
+
+- name: Restart SSH
+  ansible.builtin.service:
+    name: ssh
+    state: restarted
+  listen: Apply SSH configuration
