@@ -75,50 +75,57 @@ jobs:
         shell: bash
         run: echo "IMAGE_NAME=${IMAGE_NAME,,}" >> "$GITHUB_ENV"
 
-      - name: Build image
-        run: docker build --tag "devops-ci-app:${GITHUB_SHA}" .
+      - name: Set up ARM64 emulation
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
 
-      - name: Smoke-test container
+      - name: Build images
+        shell: bash
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --load --platform "linux/$arch" \
+              --tag "devops-ci-app:${GITHUB_SHA}-$arch" .
+          done
+
+      - name: Smoke-test both images
         shell: bash
         run: |
           set -euo pipefail
-          cleanup() {
-            docker logs smoke || true
-            docker rm -f smoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
+          for arch in amd64 arm64; do
+            (
+              echo "Testing linux/$arch"
+              container="smoke-$arch"
+              cleanup() {
+                docker logs "$container" || true
+                docker rm -f "$container" >/dev/null 2>&1 || true
+              }
+              trap cleanup EXIT
 
-          docker run -d --name smoke -p 127.0.0.1:5000:5000 "devops-ci-app:${GITHUB_SHA}"
+              docker run -d --platform "linux/$arch" --name "$container" \
+                -p 127.0.0.1:5000:5000 "devops-ci-app:${GITHUB_SHA}-$arch"
 
-          ready=0
-          for attempt in {1..15}; do
-            if curl --fail --silent --show-error --max-time 2 \
-              http://127.0.0.1:5000/health --output health.json; then
-              ready=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$ready" -ne 1 ]; then
-            echo "::error::/health did not respond after 15 attempts"
-            exit 1
-          fi
-
-          python3 -m json.tool health.json
-          python3 - <<'PY'
+              curl --fail --silent --show-error --max-time 2 \
+                --retry 15 --retry-all-errors --retry-delay 1 --retry-max-time 45 \
+                http://127.0.0.1:5000/health --output health.json
+              python3 -m json.tool health.json
+              python3 - <<'PY'
           import json
           from pathlib import Path
           payload = json.loads(Path("health.json").read_text(encoding="utf-8"))
           assert payload == {"status": "ok"}, f"unexpected /health payload: {payload}"
           PY
-          docker exec smoke id
+              docker exec "$container" id
+            )
+          done
 
-      - name: Tag registry image
+      - name: Tag registry images
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
         run: |
-          docker tag "devops-ci-app:${GITHUB_SHA}" "${IMAGE_NAME}:${GITHUB_SHA}"
-          docker tag "devops-ci-app:${GITHUB_SHA}" "${IMAGE_NAME}:latest"
+          for arch in amd64 arm64; do
+            docker tag "devops-ci-app:${GITHUB_SHA}-$arch" "${IMAGE_NAME}:${GITHUB_SHA}-$arch"
+          done
 
       - name: Log in to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -126,8 +133,14 @@ jobs:
           REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: printf '%s\n' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-      - name: Push image
+      - name: Publish multi-platform image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
         run: |
-          docker push "${IMAGE_NAME}:${GITHUB_SHA}"
-          docker push "${IMAGE_NAME}:latest"
+          docker push "${IMAGE_NAME}:${GITHUB_SHA}-amd64"
+          docker push "${IMAGE_NAME}:${GITHUB_SHA}-arm64"
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${GITHUB_SHA}" \
+            --tag "${IMAGE_NAME}:latest" \
+            "${IMAGE_NAME}:${GITHUB_SHA}-amd64" \
+            "${IMAGE_NAME}:${GITHUB_SHA}-arm64"
